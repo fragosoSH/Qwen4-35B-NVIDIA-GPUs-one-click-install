@@ -442,18 +442,28 @@ CONTEXT_SIZE="${CONTEXT_SIZE:-199936}"
 if [ -n "${GPU_MEM_GB:-}" ]; then
     echo "GPU memory budget: ${GPU_MEM_GB} GB (from ${_gpu_from})"
 else
-    _vram=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1) || true
-    if [ "${_vram:-0}" -gt 0 ] 2>/dev/null; then
-        # discrete GPU: VRAM minus a little headroom (e.g. 24 GB card -> 22)
-        GPU_MEM_GB=$(( _vram / 1024 - 2 ))
+    _auto_split="$("$PYTHON" -c "import sys; sys.path.insert(0, 'tools'); import profiles; g = profiles.detect_gpu(); print(g.split_budget_str())" 2>/dev/null || true)"
+    if [ -n "$_auto_split" ]; then
+        GPU_MEM_GB="$_auto_split"
     else
         # GB10/unified memory (nvidia-smi reports no total): available system
         # RAM minus a reserve for the OS and anything else on the box
         GPU_MEM_GB=$(( $(_free_gib 7) - 16 ))
+        if [ "$GPU_MEM_GB" -lt 8 ]; then GPU_MEM_GB=8; fi
     fi
-    if [ "$GPU_MEM_GB" -lt 8 ]; then GPU_MEM_GB=8; fi
     echo "GPU_MEM_GB not set — auto-detected budget: ${GPU_MEM_GB} GB (override in .env)"
 fi
+TENSOR_PARALLEL="$(echo "${TENSOR_PARALLEL:-auto}" | tr '[:upper:]' '[:lower:]')"
+TP_BACKEND="$(echo "${TP_BACKEND:-native}" | tr '[:upper:]' '[:lower:]')"
+TP_MOE_TENSOR_SPLIT="$(echo "${TP_MOE_TENSOR_SPLIT:-no}" | tr '[:upper:]' '[:lower:]')"
+NGRAM_RAM="$(echo "${NGRAM_RAM:-no}" | tr '[:upper:]' '[:lower:]')"
+VISION="$(echo "${VISION:-auto}" | tr '[:upper:]' '[:lower:]')"
+case "$VISION" in
+    0|false|no|off|none) VISION=off ;;
+    auto|on|yes|true|1)  VISION=auto ;;
+    *) echo "VISION=$VISION is not auto/off - using auto" >&2; VISION=auto ;;
+esac
+IMAGE_MAX_PIXELS="${IMAGE_MAX_PIXELS:-1048576}"
 CACHE_QUANT="${CACHE_QUANT:-none}"
 CPU_CACHE_GB="${CPU_CACHE_GB:-0}"
 # Seconds between the server's live " .. " progress lines (0 = off; the
@@ -520,7 +530,18 @@ cmd=("$PYTHON" -u tools/serve_openai.py
      --host "$HOST"
      --port "$PORT"
      --cache_size "$CONTEXT_SIZE"
-     --grid_size "$GPU_MEM_GB")
+     --grid_size "$GPU_MEM_GB"
+     --tensor_parallel "$TENSOR_PARALLEL"
+     --tp_backend "$TP_BACKEND"
+     --vision "$VISION"
+     --image_max_pixels "$IMAGE_MAX_PIXELS")
+
+case "$TP_MOE_TENSOR_SPLIT" in
+    1|yes|true|on) cmd+=(--tp_moe_tensor_split) ;;
+esac
+case "$NGRAM_RAM" in
+    1|yes|true|on) cmd+=(--ngram_ram) ;;
+esac
 
 case "$CACHE_QUANT" in
     none|[2-8]|[2-8],[2-8]) ;;

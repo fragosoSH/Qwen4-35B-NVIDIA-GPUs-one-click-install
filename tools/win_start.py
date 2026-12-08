@@ -561,8 +561,8 @@ def torch_index_for_driver(cfg: dict[str, str]) -> str:
     return DEFAULT_TORCH_INDEX
 
 
-def nvidia_mem_mib() -> tuple[int, int, int]:
-    """(used, free, total) MiB for GPU 0 via nvidia-smi, or (0, 0, 0)."""
+def nvidia_all_mem_mib() -> list[tuple[int, int, int]]:
+    """[(used, free, total), ...] MiB for all GPUs via nvidia-smi."""
     try:
         r = subprocess.run(
             ["nvidia-smi", "--query-gpu=memory.used,memory.free,memory.total",
@@ -570,12 +570,23 @@ def nvidia_mem_mib() -> tuple[int, int, int]:
             capture_output=True, text=True, timeout=10,
         )
         if r.returncode == 0:
-            parts = [int(float(x)) for x in (r.stdout or "").strip().splitlines()[0].split(",")]
-            if len(parts) == 3:
-                return parts[0], parts[1], parts[2]
+            out: list[tuple[int, int, int]] = []
+            for line in (r.stdout or "").strip().splitlines():
+                if not line.strip():
+                    continue
+                parts = [int(float(x)) for x in line.split(",")]
+                if len(parts) == 3:
+                    out.append((parts[0], parts[1], parts[2]))
+            return out
     except (FileNotFoundError, ValueError, IndexError, subprocess.TimeoutExpired):
         pass
-    return 0, 0, 0
+    return []
+
+
+def nvidia_mem_mib() -> tuple[int, int, int]:
+    """(used, free, total) MiB for GPU 0 via nvidia-smi, or (0, 0, 0)."""
+    rows = nvidia_all_mem_mib()
+    return rows[0] if rows else (0, 0, 0)
 
 
 def vram_users_windows(min_mib: int = 40) -> list[tuple[int, str, int]]:
@@ -617,25 +628,43 @@ def vram_users_windows(min_mib: int = 40) -> list[tuple[int, str, int]]:
 
 def vram_preflight(gpu_mem_gb: str, margin_gib: float = 0.3) -> None:
     """Make sure ~GPU_MEM_GB of VRAM is actually free before the long load.
-    On Windows a short budget does not fail loudly: the driver can spill CUDA
-    memory to system RAM and the model then runs many times slower."""
+    Supports both single-GPU ('14.7') and comma-separated multi-GPU ('22.1,22.1')
+    budgets. On Windows a short budget does not fail loudly: the driver can spill
+    CUDA memory to system RAM and the model then runs many times slower."""
+    raw = (gpu_mem_gb or "").strip()
+    if not raw or raw.lower() == "auto":
+        return
     try:
-        need_mib = int(float(gpu_mem_gb) * 1024)
+        needs_mib = [int(float(x.strip()) * 1024) for x in raw.split(",")]
     except ValueError:
         return
-    used, free, total = nvidia_mem_mib()
-    if total <= 0:
+    if not any(n > 0 for n in needs_mib):
+        return
+    rows = nvidia_all_mem_mib()
+    if not rows:
         warn("nvidia-smi not found - skipping the free-VRAM check.")
         return
-    want = need_mib + int(margin_gib * 1024)
     gib = lambda m: f"{m / 1024:.1f} GB"
-    if total < want:
-        warn(f"This GPU has {gib(total)} of VRAM but the recipe needs about {gib(need_mib)}.")
-        warn("Lower GPU_MEM_GB and CONTEXT_SIZE in .env, or the load will fail / crawl.")
-    while free < want:
+    margin_mib = int(margin_gib * 1024)
+    active = [(i, n) for i, n in enumerate(needs_mib) if n > 0 and i < len(rows)]
+    if not active:
+        return
+    for i, need_mib in active:
+        _u, _f, total = rows[i]
+        if total < need_mib + margin_mib:
+            label = f"GPU {i}" if len(active) > 1 else "This GPU"
+            warn(f"{label} has {gib(total)} of VRAM but the recipe needs about {gib(need_mib)}.")
+            warn("Lower GPU_MEM_GB and CONTEXT_SIZE in .env, or the load will fail / crawl.")
+    while True:
+        short = [(i, need_mib, rows[i]) for i, need_mib in active
+                 if rows[i][1] < need_mib + margin_mib]
+        if not short:
+            break
         print()
-        print(f"  {yellow('VRAM check')}  need ~{gib(need_mib)} free, have {gib(free)} "
-              f"(of {gib(total)}, {gib(used)} in use)")
+        for i, need_mib, (used, free, total) in short:
+            prefix = f"GPU {i} " if len(active) > 1 else ""
+            print(f"  {yellow('VRAM check')}  {prefix}need ~{gib(need_mib)} free, have {gib(free)} "
+                  f"(of {gib(total)}, {gib(used)} in use)")
         users = vram_users_windows()
         if users:
             print("  Close these before continuing (they hold VRAM):")
@@ -649,13 +678,19 @@ def vram_preflight(gpu_mem_gb: str, margin_gib: float = 0.3) -> None:
             f"  {green('?')} Press Enter to re-check, 'c' to continue anyway, 'q' to quit  "
             f"{dim('(auto-continue in 120s)')} ", 120)
         if ans is None or ans.lower() in ("c", "continue"):
-            warn(f"Continuing with {gib(free)} free. If the load fails or is very slow, "
+            warn("Continuing with tight free VRAM. If the load fails or is very slow, "
                  "free VRAM or lower CONTEXT_SIZE / GPU_MEM_GB in .env.")
             return
         if ans.lower() in ("q", "quit", "exit"):
             die("Stopped by user (free some VRAM and run windows\\start.bat again).", 3)
-        used, free, total = nvidia_mem_mib()
-    step_ok(f"VRAM  {gib(free)} free of {gib(total)}  (need ~{gib(need_mib)})")
+        rows = nvidia_all_mem_mib() or rows
+    if len(active) == 1:
+        i, need_mib = active[0]
+        _u, free, total = rows[i]
+        step_ok(f"VRAM  {gib(free)} free of {gib(total)}  (need ~{gib(need_mib)})")
+    else:
+        summary = ", ".join(f"GPU {i}: {gib(rows[i][1])}/{gib(rows[i][2])}" for i, _ in active)
+        step_ok(f"VRAM  {summary} free")
 
 
 def download_model(py: Path, repo: str, dest: Path, label: str, revision: str | None = None,
@@ -1396,12 +1431,19 @@ def server_command(cfg: dict[str, str]):
     if gpu_mem:
         info(f"VRAM budget  {gpu_mem} GB   context  {context}   cache  {cache_quant}   draft  {draft}   images  {vision_mode}")
     else:
-        vram = nvidia_total_mib()
-        if vram > 0:
-            gpu_mem = str(max(vram // 1024 - 2, 8))
+        import profiles as _profiles
+        auto_split = _profiles.detect_gpu().split_budget_str()
+        if auto_split:
+            gpu_mem = auto_split
         else:
-            gpu_mem = "14.7"
+            vram = nvidia_total_mib()
+            gpu_mem = str(max(vram // 1024 - 2, 8)) if vram > 0 else "14.7"
         info(f"VRAM budget  {gpu_mem} GB (auto)   context  {context}")
+
+    tensor_parallel = (cfg.get("TENSOR_PARALLEL") or "auto").strip().lower()
+    tp_backend = (cfg.get("TP_BACKEND") or "native").strip().lower()
+    tp_moe_ts = (cfg.get("TP_MOE_TENSOR_SPLIT") or "no").strip().lower() in ("1", "yes", "true", "on")
+    ngram_ram = (cfg.get("NGRAM_RAM") or "no").strip().lower() in ("1", "yes", "true", "on")
 
     if draft not in ("mtp", "none", "dflash2"):
         die(f"DRAFT must be mtp, none or dflash2 (got: {draft})")
@@ -1431,8 +1473,14 @@ def server_command(cfg: dict[str, str]):
         "--port", port,
         "--cache_size", context,
         "--grid_size", gpu_mem,
+        "--tensor_parallel", tensor_parallel,
+        "--tp_backend", tp_backend,
         "--draft_model", str(drafter) if drafter is not None else draft,
     ]
+    if tp_moe_ts:
+        cmd.append("--tp_moe_tensor_split")
+    if ngram_ram:
+        cmd.append("--ngram_ram")
     if cache_quant != "none":
         cmd.extend(["--cache_quant", cache_quant])
     if cpu_cache not in ("0", "0.0", ""):

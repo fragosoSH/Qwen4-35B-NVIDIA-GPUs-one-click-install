@@ -362,7 +362,8 @@ def recommend(options: list[dict]) -> dict | None:
 
 
 def plan(total_gib: float, want_vision: bool | None = None,
-         variant: str | None = None) -> tuple[float, list[dict]]:
+         variant: str | None = None,
+         per_gpu_gib: list[float] | None = None) -> tuple[float, list[dict]]:
     """Return (budget, options): one row per quant that fits with >= 32k context,
     highest quality first. KV cache is always the stock int4 (runs on every
     supported GPU, measured within 0.001 KL of fp16).
@@ -374,7 +375,7 @@ def plan(total_gib: float, want_vision: bool | None = None,
         False - images off everywhere, so all of the VRAM goes to context.
         None  - the automatic rule (the default, and what --auto uses): keep
                 images when they cost less than a quarter of the context."""
-    budget = budget_gib(total_gib)
+    budget = round(sum(budget_gib(v) for v in per_gpu_gib), 1) if per_gpu_gib else budget_gib(total_gib)
     options = []
     for q in quants_for(variant):
         picked = plan_one(q, "4", budget, want_vision)
@@ -398,8 +399,37 @@ def plan(total_gib: float, want_vision: bool | None = None,
 # -------------------------------------------------------------- hardware -----
 
 class GPU:
-    def __init__(self, name="", total_gib=0.0, cc=0.0, driver=""):
+    def __init__(self, name="", total_gib=0.0, cc=0.0, driver="",
+                 count: int | None = None, per_gpu_gib: list[float] | None = None):
         self.name, self.total_gib, self.cc, self.driver = name, total_gib, cc, driver
+        if per_gpu_gib is not None:
+            self.per_gpu_gib = [float(v) for v in per_gpu_gib if float(v) > 0]
+        elif total_gib > 0:
+            self.per_gpu_gib = [float(total_gib)]
+        else:
+            self.per_gpu_gib = []
+        self.count = int(count) if count is not None else len(self.per_gpu_gib)
+
+    @property
+    def per_gpu_budgets(self) -> list[float]:
+        return [budget_gib(v) for v in self.per_gpu_gib]
+
+    @property
+    def total_budget_gib(self) -> float:
+        if self.per_gpu_gib:
+            return round(sum(self.per_gpu_budgets), 1)
+        return budget_gib(self.total_gib) if self.total_gib > 0 else 0.0
+
+    def split_budget_str(self, need_gib: float | None = None) -> str:
+        budgets = self.per_gpu_budgets
+        if len(budgets) > 1:
+            return ",".join(f"{b:.1f}" for b in budgets)
+        if len(budgets) == 1:
+            b = budgets[0]
+            if need_gib is not None:
+                b = min(b, need_gib + 1.5)
+            return f"{b:.1f}"
+        return ""
 
     @property
     def arch(self) -> str:
@@ -415,20 +445,51 @@ class GPU:
         return "pre-Pascal" if c else "unknown"
 
 
-def detect_gpu() -> GPU:
-    """GPU 0 via nvidia-smi: name, total VRAM (GiB), compute capability, driver."""
+def _filter_visible_gpus(gpus: list[GPU]) -> list[GPU]:
+    """Honor numeric CUDA_VISIBLE_DEVICES when set (e.g. '0,1' or '1')."""
+    vis = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if vis is None:
+        return gpus
+    vis = vis.strip()
+    if not vis or vis.lower() in ("none", "nodevfiles"):
+        return []
+    parts = [p.strip() for p in vis.split(",") if p.strip()]
+    if not parts:
+        return []
+    if all(re.fullmatch(r"-?\d+", p) for p in parts):
+        out = []
+        for p in parts:
+            idx = int(p)
+            if idx < 0:
+                break
+            if 0 <= idx < len(gpus):
+                out.append(gpus[idx])
+        return out
+    return gpus
+
+
+def detect_gpus() -> list[GPU]:
+    """All visible NVIDIA GPUs via nvidia-smi."""
+    gpus: list[GPU] = []
     try:
         r = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,compute_cap,driver_version",
                             "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10)
         if r.returncode == 0 and r.stdout.strip():
-            parts = [x.strip() for x in r.stdout.strip().splitlines()[0].split(",")]
-            # the name itself may contain commas: take the last three fields as numbers
-            driver = parts[-1]
-            cc = float(parts[-2]) if parts[-2].replace(".", "").isdigit() else 0.0
-            mib = float(parts[-3])
-            name = ",".join(parts[:-3]).strip()
-            if mib > 0:
-                return GPU(name, mib / 1024, cc, driver)
+            for line in r.stdout.strip().splitlines():
+                if not line.strip():
+                    continue
+                parts = [x.strip() for x in line.split(",")]
+                if len(parts) < 4:
+                    continue
+                # the name itself may contain commas: take the last three fields as numbers
+                driver = parts[-1]
+                cc = float(parts[-2]) if parts[-2].replace(".", "").isdigit() else 0.0
+                mib = float(parts[-3])
+                name = ",".join(parts[:-3]).strip()
+                if mib > 0:
+                    gpus.append(GPU(name, mib / 1024, cc, driver, count=1, per_gpu_gib=[mib / 1024]))
+            if gpus:
+                return _filter_visible_gpus(gpus)
     except (FileNotFoundError, ValueError, IndexError, subprocess.TimeoutExpired):
         pass
     # older drivers do not know compute_cap: fall back to name + memory only
@@ -436,11 +497,36 @@ def detect_gpu() -> GPU:
         r = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
                            capture_output=True, text=True, timeout=10)
         if r.returncode == 0 and r.stdout.strip():
-            name, mem = [x.strip() for x in r.stdout.strip().splitlines()[0].rsplit(",", 1)]
-            return GPU(name, float(mem) / 1024, 0.0, "")
+            for line in r.stdout.strip().splitlines():
+                if not line.strip() or "," not in line:
+                    continue
+                name, mem = [x.strip() for x in line.rsplit(",", 1)]
+                mib = float(mem)
+                if mib > 0:
+                    gpus.append(GPU(name, mib / 1024, 0.0, "", count=1, per_gpu_gib=[mib / 1024]))
+            if gpus:
+                return _filter_visible_gpus(gpus)
     except (FileNotFoundError, ValueError, subprocess.TimeoutExpired):
         pass
-    return GPU()
+    return []
+
+
+def detect_gpu() -> GPU:
+    """Visible NVIDIA GPU(s) via nvidia-smi (aggregated when multiple cards exist)."""
+    gpus = detect_gpus()
+    if not gpus:
+        return GPU()
+    if len(gpus) == 1:
+        return gpus[0]
+    counts: dict[str, int] = {}
+    for x in gpus:
+        counts[x.name] = counts.get(x.name, 0) + 1
+    label = " + ".join(f"{n}x {nm}" if n > 1 else nm for nm, n in counts.items())
+    per_gpu = [x.total_gib for x in gpus]
+    ccs = [x.cc for x in gpus if x.cc]
+    min_cc = min(ccs) if ccs else 0.0
+    driver = next((x.driver for x in gpus if x.driver), "")
+    return GPU(label, sum(per_gpu), min_cc, driver, count=len(gpus), per_gpu_gib=per_gpu)
 
 
 def gpu_support(g: GPU) -> tuple[str, list[str]]:
@@ -608,9 +694,15 @@ def write_env(path: Path, updates: dict[str, str]) -> None:
             raise
 
 
-def env_updates(o: dict, gpu_name: str) -> dict[str, str]:
+def env_updates(o: dict, gpu_name: str, gpu: GPU | None = None) -> dict[str, str]:
     model_id = Path(o["model_dir"]).name.lower()
-    return {
+    if gpu is not None and gpu.count > 1:
+        gpu_mem = gpu.split_budget_str()
+    else:
+        # cap = what this profile needs + 1.5 GB headroom, never above the card's budget;
+        # the pre-flight then asks for that much free VRAM, not the whole card
+        gpu_mem = f"{min(o['budget'], o['need'] + 1.5):.1f}"
+    updates = {
         "PROFILE": profile_id(o),
         "PROFILE_GPU": gpu_name.replace("=", " ").split("  [")[0] or "unknown",
         "MODEL_DIR": o["model_dir"],
@@ -619,11 +711,12 @@ def env_updates(o: dict, gpu_name: str) -> dict[str, str]:
         "MODEL_ID": model_id,
         "CONTEXT_SIZE": str(o["ctx"]),
         "CACHE_QUANT": o["cache"],
-        # cap = what this profile needs + 1.5 GB headroom, never above the card's budget;
-        # the pre-flight then asks for that much free VRAM, not the whole card
-        "GPU_MEM_GB": f"{min(o['budget'], o['need'] + 1.5):.1f}",
+        "GPU_MEM_GB": gpu_mem,
         "VISION": "auto" if o["vision"] else "off",
     }
+    if gpu is not None and gpu.count > 1:
+        updates["TENSOR_PARALLEL"] = "auto"
+    return updates
 
 
 # ------------------------------------------------------------------- UI ------
@@ -687,9 +780,15 @@ def row(n, qual, ctx, img, vram, dl, quant, tag="") -> str:
 def show_menu(g: "GPU", budget: float, options: list[dict], current: dict | None) -> None:
     arch = f"  ({g.arch})" if g.cc else ""
     drv = f"  |  driver {g.driver}" if g.driver else ""
+    split_note = (f"  ({' + '.join(f'{v:.0f}' for v in g.per_gpu_gib)} GB, tensor parallel)"
+                  if g.count > 1 and len(g.per_gpu_gib) > 1 else "")
     print()
-    print(f"  GPU: {g.name or 'unknown'}{arch}  |  {g.total_gib:.0f} GB VRAM{drv}")
-    print(f"  Budget for the model: {budget:.1f} GB   (VRAM minus driver/desktop headroom)")
+    print(f"  GPU: {g.name or 'unknown'}{arch}  |  {g.total_gib:.0f} GB VRAM{split_note}{drv}")
+    if g.count > 1 and len(g.per_gpu_budgets) > 1:
+        per_b = ", ".join(f"{b:.1f}" for b in g.per_gpu_budgets)
+        print(f"  Budget for the model: {budget:.1f} GB total ({per_b} GB per GPU)")
+    else:
+        print(f"  Budget for the model: {budget:.1f} GB   (VRAM minus driver/desktop headroom)")
     print()
     print("  " + row("#", "Quality", "Context", "Images", "VRAM use", "Download", "Quant"))
     print("  " + "-" * 85)
@@ -754,7 +853,8 @@ def choose(options: list[dict], auto: bool, default: int = 1, timeout: float = 9
 INST_COLS = "{n:>3}  {qual:<14} {ctx:<12} {img:<7} {vram:>10}   {quant:<8}{tag}"
 
 
-def installed(total_gib: float, cfg: dict | None = None) -> list[dict]:
+def installed(total_gib: float, cfg: dict | None = None,
+              per_gpu_gib: list[float] | None = None) -> list[dict]:
     """Every quant whose weights are complete on this disk, best quality first.
 
     A row is a whole profile - the same dict plan() builds - so starting one
@@ -765,7 +865,10 @@ def installed(total_gib: float, cfg: dict | None = None) -> list[dict]:
     may have been tuned by hand and a start is no place to overwrite them.
     """
     cfg = cfg or {}
-    budget = budget_gib(total_gib) if total_gib > 0 else 0.0
+    if per_gpu_gib:
+        budget = round(sum(budget_gib(v) for v in per_gpu_gib), 1)
+    else:
+        budget = budget_gib(total_gib) if total_gib > 0 else 0.0
     cur_dir = Path((cfg.get("MODEL_DIR") or "").replace("\\", "/")).name.lower()
     rows: list[dict] = []
     for q in ALL_QUANTS:
@@ -878,7 +981,7 @@ def choose_installed(cfg: dict, auto: bool = False, timeout: float = 45.0,
         # which is worse than not asking: .env already holds settings that were
         # written when the card could be read, so start those.
         return "keep"
-    rows = installed(g.total_gib, cfg)
+    rows = installed(g.total_gib, cfg, per_gpu_gib=g.per_gpu_gib or None)
     pending = unfinished()
     startable = [o for o in rows if o["fits"]]
     # A MODEL_DIR of the user's own - a quant this kit does not ship, or a
@@ -1051,6 +1154,8 @@ def run(force: bool = False, auto: bool = False, vram: float | None = None, list
     g = detect_gpu()
     if vram:
         g.total_gib = float(vram)
+        g.per_gpu_gib = [float(vram)]
+        g.count = 1
         g.name = g.name or f"(assumed {vram} GB)"
     if cc_override:
         g.cc = cc_override
@@ -1061,6 +1166,8 @@ def run(force: bool = False, auto: bool = False, vram: float | None = None, list
         else:
             total = ask_vram()
         g.total_gib = total
+        g.per_gpu_gib = [total]
+        g.count = 1
     status, notes = gpu_support(g)
     gpu_name = g.name
     for n in notes:
@@ -1076,9 +1183,11 @@ def run(force: bool = False, auto: bool = False, vram: float | None = None, list
     else:
         chosen_variant = ask_variant(auto, default=variant_from_cfg(cfg))
     want_vision = None if (auto or list_only) else ask_vision(auto, total, chosen_variant)
-    budget, options = plan(total, want_vision, variant=chosen_variant)
+    budget, options = plan(total, want_vision, variant=chosen_variant,
+                           per_gpu_gib=g.per_gpu_gib or None)
     if want_vision:
-        text_only = plan(total, False, variant=chosen_variant)[1]
+        text_only = plan(total, False, variant=chosen_variant,
+                         per_gpu_gib=g.per_gpu_gib or None)[1]
         shown = {o["quant"] for o in options}
         hidden = [o for o in text_only if o["quant"] not in shown]
         if hidden and options:
@@ -1146,7 +1255,7 @@ def run(force: bool = False, auto: bool = False, vram: float | None = None, list
                 print("    choice; this menu will show again next start. Add PROFILE=current to .env to stop it.")
         print("  OK  keeping the current settings")
         return 0
-    upd = env_updates(o, gpu_name)
+    upd = env_updates(o, gpu_name, gpu=g)
     # asked here as well as on the setup page, so the console front door and
     # the browser one write the same file for the same reasons
     want_ui = ask_start(cfg, auto)
@@ -1191,7 +1300,7 @@ def pick(auto: bool = False) -> int:
                               or Path((cfg.get("MODEL_DIR") or "").strip()).is_dir()):
         return 0                          # already what .env says; leave it alone
     try:
-        write_env(ENV_FILE, env_updates(choice, g.name))
+        write_env(ENV_FILE, env_updates(choice, g.name, gpu=g))
     except PermissionError:
         print("  ! Cannot write .env: another program has it open.")
         return 4

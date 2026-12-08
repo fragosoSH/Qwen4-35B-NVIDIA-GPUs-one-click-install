@@ -241,7 +241,8 @@ def probe(cfg: dict) -> dict:
 
     return {
         "gpu": {"name": gpu.name, "vram_gib": round(gpu.total_gib, 1), "cc": gpu.cc,
-                "arch": gpu.arch, "driver": gpu.driver, "support": support, "notes": notes},
+                "arch": gpu.arch, "driver": gpu.driver, "support": support, "notes": notes,
+                "count": gpu.count, "per_gpu_gib": [round(v, 1) for v in gpu.per_gpu_gib]},
         "python": {"version": ".".join(str(x) for x in sys.version_info[:3]),
                    "found": _system_python() is not None, "tag": tags.get("py", "")},
         "disk_free_gb": round(_disk_free_gb(ROOT), 1),
@@ -276,10 +277,11 @@ def options_for(cfg: dict, vram_gib: float = 0.0, want_vision=None,
                 "needs_vram": True, "vision": want_vision,
                 "variant": chosen_variant,
                 "hidden_by_vision": [], "vision_cost": ""}
-    budget, options = profiles.plan(total, want_vision, variant=chosen_variant)
+    per_gpu = None if vram_gib else (gpu.per_gpu_gib or None)
+    budget, options = profiles.plan(total, want_vision, variant=chosen_variant, per_gpu_gib=per_gpu)
     if want_vision and not options:
         # every quant was dropped by the images requirement, not by the card
-        options = profiles.plan(total, False, variant=chosen_variant)[1]
+        options = profiles.plan(total, False, variant=chosen_variant, per_gpu_gib=per_gpu)[1]
         want_vision = False
     current = (cfg.get("PROFILE") or "").strip().lower()
     for o in options:
@@ -302,7 +304,7 @@ def options_for(cfg: dict, vram_gib: float = 0.0, want_vision=None,
     hidden = []
     if want_vision:
         shown = {o["quant"] for o in options}
-        hidden = [o["quant"] for o in profiles.plan(total, False, variant=chosen_variant)[1]
+        hidden = [o["quant"] for o in profiles.plan(total, False, variant=chosen_variant, per_gpu_gib=per_gpu)[1]
                   if o["quant"] not in shown]
     return {"budget": round(budget, 1), "options": options, "gpu": gpu.name,
             "vram_gib": round(total, 1), "needs_vram": False,
@@ -321,7 +323,8 @@ def apply_choice(cfg: dict, quant_id: str, vram_gib: float = 0.0, want_vision=No
         raise SetupError(f"{quant_id} is not one of the profiles that fit this GPU.",
                          "Reload the page - the list is built from the card that is installed.")
     gpu_name = data.get("gpu") or "unknown"
-    updates = profiles.env_updates(chosen, gpu_name)
+    gpu = None if vram_gib else profiles.detect_gpu()
+    updates = profiles.env_updates(chosen, gpu_name, gpu=gpu)
     try:
         profiles.write_env(ENV_FILE, updates)
     except PermissionError as e:

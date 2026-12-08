@@ -808,7 +808,9 @@ def cmd_doctor(a) -> int:
             import profiles                                 # noqa: WPS433
             g = profiles.detect_gpu()
             if g.total_gib:
-                ok("GPU", f"{g.name}  {g.total_gib:.0f} GB  {g.arch}  "
+                split_info = (f" ({' + '.join(f'{v:.0f}' for v in g.per_gpu_gib)} GB)"
+                              if g.count > 1 and len(g.per_gpu_gib) > 1 else "")
+                ok("GPU", f"{g.name}  {g.total_gib:.0f} GB{split_info}  {g.arch}  "
                           f"driver {g.driver}")
             else:
                 warn("GPU", "nvidia-smi answered nothing useful")

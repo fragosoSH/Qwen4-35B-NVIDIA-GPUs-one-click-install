@@ -60,7 +60,7 @@ Launch (from repo root; 16 GB NVIDIA recipe):
   .venv/bin/python tools/serve_openai.py \
       -m models/Qwen4-35B-A3B-EXL3-2.0bpw -gs 14.7 -cs 262144 -cq 4 --port 8888
 """
-import argparse, asyncio, atexit, json, os, re, sys, time, threading, uuid
+import argparse, asyncio, atexit, json, math, os, re, signal, sys, time, threading, uuid
 import token_budget          # tools/token_budget.py: cache-fit clamp on max_tokens
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from aiohttp import web
@@ -83,6 +83,9 @@ stats = {
     # per-request " == stats" line said, for GET /health. Additive - the
     # cumulative counters above are what sparkDash consumes and stay as-is.
     "last_request": None,
+    "gpus": [],
+    "tensor_parallel": False,
+    "tp_backend": None,
 }
 
 def _bump_stats(prompt=0, completion=0):
@@ -388,28 +391,118 @@ def _quiet_triton():
     atexit.register(_flush_on_exit)
 
 
-def _cap_process_vram(gb):
-    """Hard-cap this process to `gb` GiB so a large unified-memory box
-    behaves like a discrete card with that much free VRAM. ExLlama lifts
-    the CUDA fraction after autosplit; pin it back to the same cap."""
+def parse_grid_size(spec):
+    """Parse GPU_MEM_GB / --grid_size into a per-device GiB list, or None for 'auto'.
+
+    Accepts a single float (14.7), a single string ('14.7'), a comma-separated
+    per-GPU split ('22.1,22.1' or '22.1,0'), or 'auto'. Raises ValueError on
+    malformed specs or when no device has a positive budget.
+    """
+    if spec is None:
+        return None
+    if isinstance(spec, (int, float)):
+        v = float(spec)
+        if not math.isfinite(v) or v <= 0:
+            raise ValueError(f"grid_size must be > 0 (got {spec!r})")
+        return [v]
+    raw = str(spec).strip()
+    if not raw or raw.lower() == "auto":
+        return None
+    parts = [p.strip() for p in raw.split(",")]
+    out = []
+    for p in parts:
+        try:
+            v = float(p)
+        except ValueError as e:
+            raise ValueError(f"invalid grid_size entry {p!r} in {spec!r}") from e
+        if not math.isfinite(v) or v < 0:
+            raise ValueError(f"grid_size entries must be >= 0 (got {p!r} in {spec!r})")
+        out.append(v)
+    if not any(v > 0 for v in out):
+        raise ValueError(f"grid_size must allocate > 0 GB to at least one GPU (got {spec!r})")
+    return out
+
+
+def resolve_tensor_parallel(tp_mode, splits, device_count):
+    """Decide whether to enable ExLlamaV3 tensor parallelism and which GPU indices are active.
+
+    Returns (use_tp: bool, active_devices: list[int]).
+    """
+    if splits is None:
+        active = list(range(max(0, int(device_count))))
+    else:
+        active = [i for i, v in enumerate(splits) if v > 0 and i < int(device_count)]
+    mode = (tp_mode or "auto").strip().lower()
+    if mode in ("off", "no", "false", "0"):
+        return False, active
+    if mode in ("on", "yes", "true", "1"):
+        if len(active) < 2:
+            print(f" !! tensor_parallel={tp_mode!r} requested, but only {len(active)} "
+                  f"active GPU(s) available - falling back to single-GPU mode", flush = True)
+            return False, active
+        return True, active
+    if mode != "auto":
+        print(f" !! unknown tensor_parallel={tp_mode!r} - using 'auto'", flush = True)
+    return len(active) >= 2, active
+
+
+def _cap_process_vram(grid_size):
+    """Hard-cap this process per active GPU so unified-memory and multi-GPU
+    boxes respect the configured GiB budget(s). ExLlama lifts the CUDA fraction
+    after autosplit; pin it back to the same per-device cap.
+
+    Returns the clamped list[float] of per-device budgets, or None for 'auto'.
+    """
+    splits = parse_grid_size(grid_size)
+    if splits is None:
+        print(" == VRAM cap: auto (using all visible GPUs)", flush = True)
+        return None
     import torch
     from exllamav3.util import memory as _mem
     torch.cuda.init()
-    total = torch.cuda.get_device_properties(0).total_memory
-    cap_bytes = int(float(gb) * 1024 ** 3)
-    frac = min(max(cap_bytes / total, 0.01), 1.0)
+    num_devices = torch.cuda.device_count()
+    if num_devices <= 0:
+        return splits
+    if len(splits) > num_devices:
+        print(f" !! grid_size specified {len(splits)} GPU(s) ({grid_size}), "
+              f"but only {num_devices} CUDA device(s) visible - clamping", flush = True)
+        splits = splits[:num_devices]
+
+    caps = {}
+    for i, gb in enumerate(splits):
+        if gb <= 0:
+            continue
+        total = torch.cuda.get_device_properties(i).total_memory
+        cap_bytes = int(float(gb) * 1024 ** 3)
+        frac = min(max(cap_bytes / total, 0.01), 1.0)
+        caps[i] = (frac, int(frac * total), total, gb)
+
+    def _pin_one(device):
+        info = caps.get(device)
+        if info is None:
+            return 0
+        frac, eff_bytes, _total, _gb = info
+        torch.cuda.set_per_process_memory_fraction(frac, device = device)
+        return eff_bytes
 
     def _pin(devices=None):
-        for i in (devices if devices is not None else [0]):
-            torch.cuda.set_per_process_memory_fraction(frac, device = i)
+        for i in (devices if devices is not None else list(caps.keys())):
+            _pin_one(i)
 
     _pin()
-    _mem.set_memory_fraction_use = lambda use, device: _pin([device])
-    _mem.set_memory_fraction_reserve = lambda reserve, device: _pin([device])
+    _mem.set_memory_fraction_use = lambda use, device: _pin_one(device)
+    _mem.set_memory_fraction_reserve = lambda reserve, device: _pin_one(device)
     _mem.unset_memory_fraction = lambda active: _pin(active)
-    print(f" == VRAM cap: {gb} GB "
-          f"({cap_bytes / 1024**3:.2f} GiB, fraction {frac:.4f} of "
-          f"{total / 1024**3:.1f} GB device)", flush = True)
+    if len(caps) == 1:
+        idx, (frac, eff_bytes, total, gb) = next(iter(caps.items()))
+        print(f" == VRAM cap (GPU {idx}): {gb} GB "
+              f"({eff_bytes / 1024**3:.2f} GiB, fraction {frac:.4f} of "
+              f"{total / 1024**3:.1f} GB device)", flush = True)
+    else:
+        parts = [f"GPU {i}: {gb} GB ({eff / 1024**3:.2f}/{tot / 1024**3:.1f} GiB, frac {frac:.4f})"
+                 for i, (frac, eff, tot, gb) in sorted(caps.items())]
+        print(" == VRAM cap: " + " | ".join(parts), flush = True)
+    return splits
 
 
 def _patch_exl3_gated_residual():
@@ -516,7 +609,7 @@ def build_model(argv, use_draft = True):
     return generator, tokenizer, config
 
 
-def load_vision(config, max_pixels):
+def load_vision(config, max_pixels, active_devices = None):
     """Load the checkpoint's vision tower (Qwen4: BF16 vision tower)
     after the text model. Never fatal: on failure the server stays text-only."""
     vision["max_pixels"] = int(max_pixels)
@@ -530,9 +623,19 @@ def load_vision(config, max_pixels):
         print(" == images: OFF - " + vision["reason"], flush = True)
         return None
     try:
+        import torch
         from exllamav3 import Model
         vm = Model.from_config(config, component = "vision")
-        vm.load(progressbar = True)
+        if active_devices:
+            # Place the vision tower on whichever active GPU currently has the
+            # most free VRAM (on 2-GPU TP rigs GPU 0 also holds MTP + master
+            # buffers, so GPU 1 often has more headroom), and never touch an
+            # inactive GPU.
+            best_dev = max(active_devices, key = lambda d: torch.cuda.mem_get_info(d)[0])
+            vm.load(device = torch.device("cuda", best_dev), progressbar = True)
+            print(f" == vision tower loaded on GPU {best_dev}", flush = True)
+        else:
+            vm.load(progressbar = True)
         vision["model"] = vm
         vision["reason"] = "ok"
         return vm
@@ -1044,6 +1147,9 @@ async def health(request):
             "context_length": stats["context_length"],
             "last_request": stats.get("last_request"),
             "vision": vision["model"] is not None,
+            "gpus": list(stats.get("gpus") or []),
+            "tensor_parallel": bool(stats.get("tensor_parallel")),
+            "tp_backend": stats.get("tp_backend"),
         })
 
 
@@ -1473,9 +1579,19 @@ def main():
                     help = "'mtp' for MTP drafting (head inside the "
                            "main checkpoint: no extra weights, much smaller KV footprint), "
                            "a draft model's directory, or 'none' to disable drafting")
-    ap.add_argument("-gs", "--grid_size", type = float, default = 14.7,
-                    help = "GPU memory budget in GB (autosplit + process cap). "
-                           "14.7 is the 16 GB-card recipe")
+    ap.add_argument("-gs", "--grid_size", type = str, default = "14.7",
+                    help = "GPU memory budget in GB: single value ('14.7'), "
+                           "comma-separated per-GPU split ('22.1,22.1'), or 'auto'")
+    ap.add_argument("-tp", "--tensor_parallel", nargs = "?", const = "on", default = "auto",
+                    help = "Tensor parallelism across multiple GPUs: auto (default: on "
+                           "when >= 2 active GPUs), on, or off (layer split)")
+    ap.add_argument("-tpb", "--tp_backend", type = str, default = "native",
+                    choices = ["native", "nccl"],
+                    help = "Tensor-parallel backend: native (default, best for PCIe) or nccl (NVLink)")
+    ap.add_argument("-tp_moe_ts", "--tp_moe_tensor_split", action = "store_true",
+                    help = "(TP) Use tensor split for MoE layers rather than expert parallelism")
+    ap.add_argument("-ngr", "--ngram_ram", action = "store_true",
+                    help = "Keep the Qwen4 Engram PLE n-gram table in system RAM instead of streaming from disk (~41 GB RAM)")
     ap.add_argument("-cs", "--cache_size", type = int, default = 199936,
                     help = "KV cache size in tokens (default 199936 ~200k for "
                            "16 GB VRAM; must be a multiple of 256)")
@@ -1516,12 +1632,22 @@ def main():
     args = ap.parse_args()
     MODEL_ID = (args.model_id or os.path.basename(os.path.normpath(args.model))).strip().lower() or MODEL_ID
     PROGRESS_EVERY = args.progress_every
-    _cap_process_vram(args.grid_size)
+    splits = _cap_process_vram(args.grid_size)
+    import torch
+    device_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    use_tp, active_devices = resolve_tensor_parallel(args.tensor_parallel, splits, device_count)
     _draft = args.draft_model.lower()
     use_mtp = _draft == "mtp"
     use_draft = _draft not in ("none", "", "-")
-    argv = ["-m", args.model,
-            "-gs", str(args.grid_size), "-cs", str(args.cache_size)]
+    argv = ["-m", args.model, "-cs", str(args.cache_size)]
+    if splits is not None:
+        argv += ["-gs", ",".join(f"{x:g}" for x in splits)]
+    if use_tp:
+        argv += ["-tp", "-tpb", args.tp_backend]
+        if args.tp_moe_tensor_split:
+            argv += ["-tp_moe_ts"]
+    if args.ngram_ram:
+        argv += ["-ngr"]
     if use_mtp:
         argv += ["-mtp"]
     elif use_draft:
@@ -1531,23 +1657,47 @@ def main():
     if args.cpu_cache_size:
         argv += ["-ccs", str(args.cpu_cache_size)]
 
+    if use_tp:
+        gpu_note = f" across {len(active_devices)} GPUs (tensor parallel, {args.tp_backend})"
+    elif len(active_devices) > 1:
+        gpu_note = f" across {len(active_devices)} GPUs (layer split)"
+    else:
+        gpu_note = ""
+
     print(f" == loading {args.model}"
           + (" + MTP head" if use_mtp else
              (f" + draft {args.draft_model}" if use_draft else " (no draft)"))
-          + " ...", flush = True)
+          + gpu_note + " ...", flush = True)
+    # Turn SIGTERM into a clean exit so ExLlamaV3's atexit hook terminates
+    # spawned TP worker processes and frees VRAM on all GPUs.
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, lambda _signum, _frame: sys.exit(0))
     generator, tokenizer, config = build_model(argv, use_draft = use_draft)
     stats["context_length"] = int(args.cache_size)
+    stats["gpus"] = list(active_devices)
+    stats["tensor_parallel"] = bool(use_tp)
+    stats["tp_backend"] = args.tp_backend if use_tp else None
     if args.vision == "auto":
         print(" == loading vision tower (images) ...", flush = True)
-        load_vision(config, args.image_max_pixels)
+        load_vision(config, args.image_max_pixels, active_devices = active_devices)
     else:
         vision["reason"] = "disabled (--vision off)"
     try:
-        import torch
-        a = torch.cuda.memory_allocated(0) / 1024 ** 3
-        r = torch.cuda.memory_reserved(0) / 1024 ** 3
-        print(f" == cuda allocated {a:.2f} GiB, reserved {r:.2f} GiB "
-              f"(cap {args.grid_size} GB)", flush = True)
+        if len(active_devices) > 1:
+            parts = []
+            for d in active_devices:
+                free_b, total_b = torch.cuda.mem_get_info(d)
+                used_g = (total_b - free_b) / 1024 ** 3
+                tot_g = total_b / 1024 ** 3
+                parts.append(f"GPU {d}: {used_g:.2f}/{tot_g:.1f} GiB")
+            print(" == cuda VRAM used: " + " | ".join(parts)
+                  + f" (cap {args.grid_size} GB)", flush = True)
+        else:
+            d0 = active_devices[0] if active_devices else 0
+            a = torch.cuda.memory_allocated(d0) / 1024 ** 3
+            r = torch.cuda.memory_reserved(d0) / 1024 ** 3
+            print(f" == cuda allocated {a:.2f} GiB, reserved {r:.2f} GiB "
+                  f"(cap {args.grid_size} GB)", flush = True)
     except Exception as e:
         print(f" == cuda memory stats unavailable: {e}", flush = True)
     # Build and mount first, bind the port next, and only then say Ready: a
@@ -1566,17 +1716,26 @@ def main():
         inner = 52
         print(flush = True)
         print("  +" + "-" * inner + "+")
-        for line in (
+        gpu_line = (
+            f"  GPUs: {len(active_devices)} "
+            + (f"(tensor parallel, {args.tp_backend})" if use_tp else "(layer split)")
+        ) if len(active_devices) > 1 else None
+        lines = [
             "  Ready",
             f"  http://127.0.0.1:{args.port}/v1",
             f"  model: {MODEL_ID}"[:inner],
             "  OpenAI-compatible  |  API key: local",
+        ]
+        if gpu_line:
+            lines.append(gpu_line[:inner])
+        lines += [
             ("  Images: ON  (max %.1f MP per image)" % (vision["max_pixels"] / 1e6))
             if vision["model"] is not None else "  Images: off (text only)",
             (f"  Chat: http://127.0.0.1:{args.harness_port}/  (harness)"[:inner]
              if landing_on else "  Chat: any OpenAI client"),
             "  Ctrl+C to stop",
-        ):
+        ]
+        for line in lines:
             print("  |" + line.ljust(inner) + "|")
         print("  +" + "-" * inner + "+")
         print(flush = True)

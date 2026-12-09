@@ -1443,6 +1443,8 @@ def server_command(cfg: dict[str, str]):
     tensor_parallel = (cfg.get("TENSOR_PARALLEL") or "auto").strip().lower()
     tp_backend = (cfg.get("TP_BACKEND") or "native").strip().lower()
     tp_moe_ts = (cfg.get("TP_MOE_TENSOR_SPLIT") or "no").strip().lower() in ("1", "yes", "true", "on")
+    max_concurrent = (cfg.get("MAX_CONCURRENT") or "auto").strip()
+    draft_max_rows = (cfg.get("DRAFT_MAX_ROWS") or "0").strip()
     ngram_ram = (cfg.get("NGRAM_RAM") or "no").strip().lower() in ("1", "yes", "true", "on")
 
     if draft not in ("mtp", "none", "dflash2"):
@@ -1475,10 +1477,13 @@ def server_command(cfg: dict[str, str]):
         "--grid_size", gpu_mem,
         "--tensor_parallel", tensor_parallel,
         "--tp_backend", tp_backend,
+        "--max_batch_size", max_concurrent,
         "--draft_model", str(drafter) if drafter is not None else draft,
     ]
     if tp_moe_ts:
         cmd.append("--tp_moe_tensor_split")
+    if draft_max_rows not in ("0", ""):
+        cmd.extend(["--draft_max_rows", draft_max_rows])
     if ngram_ram:
         cmd.append("--ngram_ram")
     if cache_quant != "none":

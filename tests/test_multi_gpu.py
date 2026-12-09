@@ -148,5 +148,166 @@ class WinStartMultiGpuPreflightTest(unittest.TestCase):
         self.assertIn("GPU 1", ok_mock.call_args[0][0])
 
 
+class _FakeJob:
+    def __init__(self, name, tokens, fail_on_step=None):
+        self.name = name
+        self.tokens = list(tokens)
+        self.fail_on_step = fail_on_step
+        self.step = 0
+        self.started = False
+
+
+class _FakeBatchGenerator:
+    """Minimal multi-job ExLlamaV3 Generator mock that advances all active jobs in
+    lockstep per iterate() call, verifying EngineLoop runs concurrent streams
+    together rather than serializing them."""
+
+    def __init__(self, max_batch_size=8, step_delay=0.005):
+        self.max_batch_size = max_batch_size
+        self.step_delay = step_delay
+        self.pending = []
+        self.active = []
+        self.cancelled = []
+        self.max_observed_batch = 0
+        self.fail_on_enqueue = set()
+
+    def enqueue(self, job):
+        if job in self.fail_on_enqueue:
+            raise AssertionError("job exceeds cache")
+        self.pending.append(job)
+
+    def cancel(self, job):
+        self.cancelled.append(job)
+        if job in self.pending:
+            self.pending.remove(job)
+        if job in self.active:
+            self.active.remove(job)
+
+    def num_remaining_jobs(self):
+        return len(self.pending) + len(self.active)
+
+    def iterate(self):
+        import time
+        results = []
+        while self.pending and len(self.active) < self.max_batch_size:
+            job = self.pending.pop(0)
+            job.started = True
+            self.active.append(job)
+            results.append({"job": job, "stage": "started", "eos": False})
+        self.max_observed_batch = max(self.max_observed_batch, len(self.active))
+        if self.step_delay:
+            time.sleep(self.step_delay)
+        for job in list(self.active):
+            if job.fail_on_step is not None and job.step == job.fail_on_step:
+                self.active.remove(job)
+                results.append({"job": job, "stage": "error", "error": RuntimeError(f"boom:{job.name}")})
+                continue
+            tok = job.tokens[job.step]
+            job.step += 1
+            eos = job.step >= len(job.tokens)
+            if eos:
+                self.active.remove(job)
+            results.append({
+                "job": job,
+                "stage": "streaming",
+                "text": tok,
+                "eos": eos,
+                "eos_reason": "stop_token" if eos else None,
+            })
+        return results
+
+
+class ConcurrentStreamsTest(unittest.TestCase):
+    def test_resolve_max_batch_size(self):
+        self.assertEqual(serve_openai.resolve_max_batch_size("auto", [0, 1], [22.1, 22.1]), 8)
+        self.assertEqual(serve_openai.resolve_max_batch_size("auto", [0], [22.1]), 8)
+        self.assertEqual(serve_openai.resolve_max_batch_size("auto", [0], [14.7]), 4)
+        self.assertEqual(serve_openai.resolve_max_batch_size("auto", [0], None), 8)
+        self.assertEqual(serve_openai.resolve_max_batch_size("12", [0, 1], [22.1, 22.1]), 12)
+        self.assertEqual(serve_openai.resolve_max_batch_size(1, [0, 1], [22.1, 22.1]), 1)
+        with self.assertRaises(ValueError):
+            serve_openai.resolve_max_batch_size("0", [0], [14.7])
+        with self.assertRaises(ValueError):
+            serve_openai.resolve_max_batch_size("invalid", [0], [14.7])
+
+    def test_engine_loop_batches_concurrent_streams_in_parallel(self):
+        gen = _FakeBatchGenerator(max_batch_size=8, step_delay=0.005)
+        engine = serve_openai.EngineLoop(gen)
+        try:
+            jobs = [_FakeJob(f"s{i}", [f"{i}-a", f"{i}-b", f"{i}-c", f"{i}-d"]) for i in range(4)]
+            out = {j.name: [] for j in jobs}
+            handles = [
+                engine.submit(j, on_event=lambda r, name=j.name: out[name].append(r["text"]) if r.get("text") else None)
+                for j in jobs
+            ]
+            for h in handles:
+                self.assertTrue(h.done.wait(timeout=5.0))
+                self.assertIsNone(h.error)
+                self.assertFalse(h.cancelled)
+            self.assertGreaterEqual(gen.max_observed_batch, 2)
+            for i, j in enumerate(jobs):
+                self.assertEqual(out[j.name], [f"{i}-a", f"{i}-b", f"{i}-c", f"{i}-d"])
+            self.assertEqual(engine.num_jobs, 0)
+            self.assertEqual(engine.active_count, 0)
+            self.assertEqual(engine.queued_count, 0)
+        finally:
+            engine.stop()
+
+    def test_engine_loop_cancel_one_stream_keeps_siblings_running(self):
+        import threading
+        gen = _FakeBatchGenerator(max_batch_size=8, step_delay=0.01)
+        engine = serve_openai.EngineLoop(gen)
+        try:
+            stop_first = threading.Event()
+            j_cancel = _FakeJob("cancel-me", [f"c{i}" for i in range(20)])
+            j_keep = _FakeJob("keep-me", ["k0", "k1", "k2", "k3", "k4"])
+            got_cancel, got_keep = [], []
+
+            def on_cancel_evt(r):
+                if r.get("text"):
+                    got_cancel.append(r["text"])
+                    if len(got_cancel) >= 2:
+                        stop_first.set()
+
+            h1 = engine.submit(j_cancel, on_event=on_cancel_evt, should_stop=stop_first.is_set)
+            h2 = engine.submit(j_keep, on_event=lambda r: got_keep.append(r["text"]) if r.get("text") else None)
+            self.assertTrue(h1.done.wait(timeout=5.0))
+            self.assertTrue(h2.done.wait(timeout=5.0))
+            self.assertTrue(h1.cancelled)
+            self.assertLess(len(got_cancel), 20)
+            self.assertIn(j_cancel, gen.cancelled)
+            self.assertFalse(h2.cancelled)
+            self.assertIsNone(h2.error)
+            self.assertEqual(got_keep, ["k0", "k1", "k2", "k3", "k4"])
+        finally:
+            engine.stop()
+
+    def test_engine_loop_isolates_per_job_errors_and_runs_tasks(self):
+        gen = _FakeBatchGenerator(max_batch_size=8, step_delay=0.005)
+        engine = serve_openai.EngineLoop(gen)
+        try:
+            j_enq_fail = _FakeJob("enq-fail", ["x"])
+            gen.fail_on_enqueue.add(j_enq_fail)
+            j_step_fail = _FakeJob("step-fail", ["a", "b", "c"], fail_on_step=1)
+            j_ok = _FakeJob("ok", ["o0", "o1", "o2"])
+            got_ok = []
+
+            h_enq = engine.submit(j_enq_fail, on_event=lambda r: None)
+            h_step = engine.submit(j_step_fail, on_event=lambda r: None)
+            h_ok = engine.submit(j_ok, on_event=lambda r: got_ok.append(r["text"]) if r.get("text") else None)
+            task_res = engine.run_task(lambda: 42)
+
+            self.assertEqual(task_res, 42)
+            self.assertTrue(h_enq.done.wait(timeout=5.0))
+            self.assertTrue(h_step.done.wait(timeout=5.0))
+            self.assertTrue(h_ok.done.wait(timeout=5.0))
+            self.assertIsInstance(h_enq.error, AssertionError)
+            self.assertIsInstance(h_step.error, RuntimeError)
+            self.assertIsNone(h_ok.error)
+            self.assertEqual(got_ok, ["o0", "o1", "o2"])
+        finally:
+            engine.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

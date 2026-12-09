@@ -41,7 +41,8 @@ print no live line at all.
 Defaults match the serving convention: temperature 1.0, top-k 20, top-p 0.95,
 thinking enabled (reasoning arrives inline in `<think>`), speculative
 drafting active (drafter chosen via -dm, see above).
-Concurrency: requests are serialized (batch-1 draft); concurrent callers queue.
+Concurrency: continuous dynamic batching (up to --max_batch_size concurrent
+streams across all active GPUs); requests beyond the batch limit queue cleanly.
 
 Tool calling (Qwen4 XML format):
   - `tools` (OpenAI function specs) are rendered by the model's HF chat template
@@ -60,7 +61,7 @@ Launch (from repo root; 16 GB NVIDIA recipe):
   .venv/bin/python tools/serve_openai.py \
       -m models/Qwen4-35B-A3B-EXL3-2.0bpw -gs 14.7 -cs 262144 -cq 4 --port 8888
 """
-import argparse, asyncio, atexit, json, math, os, re, signal, sys, time, threading, uuid
+import argparse, asyncio, atexit, concurrent.futures, json, math, os, re, signal, sys, time, threading, uuid
 import token_budget          # tools/token_budget.py: cache-fit clamp on max_tokens
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from aiohttp import web
@@ -70,7 +71,6 @@ DRAFT_DIR = "mtp"   # default drafting method: MTP head (no external draft model
 PORT = 8888
 MODEL_ID = "qwen4-35b-a3b-exl3-2.0bpw"
 
-gen_lock = threading.Lock()          # serialize generation (batch-1 draft)
 vision = {"model": None, "max_pixels": 1048576, "reason": "not loaded"}
 IMAGE_TRIPLE = "<|vision_start|><|image_pad|><|vision_end|>"   # what the chat template emits per image
 stats_lock = threading.Lock()
@@ -86,6 +86,8 @@ stats = {
     "gpus": [],
     "tensor_parallel": False,
     "tp_backend": None,
+    "max_batch_size": 1,
+    "draft_max_rows": 0,
 }
 
 def _bump_stats(prompt=0, completion=0):
@@ -129,10 +131,9 @@ def _report_request(rid, streaming, prompt_toks, out_toks, attempt, retried,
 
     Rates come from the engine's EOS result dict, which measures stages on
     the GPU side: time_prefill = first prefill -> first token, time_generate
-    = first -> last token, time_enqueued = the in-engine queue. None of them
-    include the wait for gen_lock (requests are serialized), which is why
-    `wall` - measured around the whole iterate loop, lock wait included - is
-    the only number that grows under concurrency. A cancelled job never
+    = first -> last token, time_enqueued = the in-engine queue. `wall` is
+    measured around the whole request lifecycle (including any wait when the
+    batch or cache is full). A cancelled job never
     receives the EOS dict (generator.cancel drops it), so after a cancel the
     per-stage rates print '-' and only `wall` is real.
 
@@ -214,14 +215,13 @@ class _LiveProgress:
         self.last = time.time()
 
     def queued(self, wait):
-        """Called the moment gen_lock is finally held. The generation's clock
-        starts here either way: prefill is the next thing the engine does once
-        the lock is ours, so t_phase set now covers the WHOLE phase - matching
-        the summary's engine-side time_prefill - rather than starting at the
-        first event we happen to see, which would exclude the first, largest
-        chunk and report a duration the summary contradicts. The print itself
-        (the previous owner can be another request or image embeddings) waits
-        for 0.5 s so an idle box stays quiet."""
+        """Called the moment the job starts running on the generator. The
+        generation's clock starts here either way: prefill is the next thing the
+        engine does once the job is admitted, so t_phase set now covers the
+        WHOLE phase - matching the summary's engine-side time_prefill - rather
+        than starting at the first event we happen to see, which would exclude
+        the first, largest chunk and report a duration the summary contradicts.
+        The print itself waits for 0.5 s so an idle box stays quiet."""
         now = time.time()
         self.phase, self.t_phase, self.last = "prefill", now, now
         if PROGRESS_EVERY <= 0 or wait < 0.5:
@@ -446,6 +446,285 @@ def resolve_tensor_parallel(tp_mode, splits, device_count):
     return len(active) >= 2, active
 
 
+def resolve_max_batch_size(spec, active_devices, splits = None):
+    """Decide max concurrent streams (batch size / GDN recurrent cache slots).
+
+    Accepts 'auto' (or None/'') or an integer in 1..256.
+    In 'auto' mode:
+      - 8 concurrent streams on multi-GPU rigs (>= 2 active GPUs) or rigs
+        with >= 20 GiB total GPU budget (24 GB+ cards).
+      - 4 concurrent streams on smaller single-GPU cards (e.g. 16 GB),
+        keeping GDN recurrent state memory modest.
+    """
+    raw = "" if spec is None else str(spec).strip().lower()
+    if not raw or raw == "auto":
+        n_dev = len(active_devices) if active_devices else 1
+        if n_dev >= 2:
+            return 8
+        if splits is None:
+            return 8
+        total_gb = sum(v for v in splits if v > 0)
+        return 8 if total_gb >= 20.0 else 4
+    try:
+        val = int(raw)
+    except ValueError as e:
+        raise ValueError(f"max_batch_size must be 'auto' or an integer >= 1 (got {spec!r})") from e
+    if val < 1 or val > 256:
+        raise ValueError(f"max_batch_size must be between 1 and 256 (got {val})")
+    return val
+
+
+class _JobHandle:
+    __slots__ = (
+        "job", "on_event", "should_stop", "done",
+        "cancelled", "error", "finished", "enqueued",
+    )
+
+    def __init__(self, job, on_event, should_stop = None):
+        self.job = job
+        self.on_event = on_event
+        self.should_stop = should_stop
+        self.done = threading.Event()
+        self.cancelled = False
+        self.error = None
+        self.finished = False
+        self.enqueued = False
+
+
+class EngineLoop:
+    """Dedicated background scheduler thread owning all calls to ExLlamaV3's
+    synchronous Generator (and vision embeddings).
+
+    Allows multiple concurrent OpenAI requests (streaming and non-streaming) to
+    execute simultaneously in one continuously-batched GPU pass across all
+    active GPUs, while keeping the aiohttp event loop completely non-blocking
+    for HTTP accepts, SSE chunk flushing, /health, and disconnect detection.
+    """
+
+    def __init__(self, generator):
+        self.generator = generator
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._pending_enqueues = []
+        self._pending_cancels = []
+        self._pending_tasks = []
+        self._jobs = {}
+        self._active_set = set()
+        self._stopping = False
+        self._thread = threading.Thread(
+            target = self._run, name = "exl3-engine", daemon = True
+        )
+        self._thread.start()
+
+    @property
+    def active_count(self):
+        with self._lock:
+            return len(self._active_set)
+
+    @property
+    def queued_count(self):
+        with self._lock:
+            enqueued_waiting = max(0, len(self._jobs) - len(self._active_set))
+            return len(self._pending_enqueues) + enqueued_waiting
+
+    @property
+    def num_jobs(self):
+        with self._lock:
+            return len(self._jobs) + len(self._pending_enqueues)
+
+    def submit(self, job, on_event, should_stop = None):
+        handle = _JobHandle(job, on_event, should_stop = should_stop)
+        with self._cond:
+            if self._stopping:
+                handle.error = RuntimeError("generator engine is shutting down")
+                handle.finished = True
+                handle.done.set()
+                return handle
+            self._pending_enqueues.append(handle)
+            self._cond.notify()
+        return handle
+
+    def cancel(self, handle):
+        with self._cond:
+            if handle.finished:
+                return
+            handle.cancelled = True
+            self._pending_cancels.append(handle)
+            self._cond.notify()
+
+    def run_task(self, fn):
+        fut = concurrent.futures.Future()
+        with self._cond:
+            if self._stopping:
+                fut.set_exception(RuntimeError("generator engine is shutting down"))
+                return fut.result()
+            self._pending_tasks.append((fn, fut))
+            self._cond.notify()
+        return fut.result()
+
+    def stop(self, timeout = 5.0):
+        with self._cond:
+            self._stopping = True
+            for h in list(self._pending_enqueues):
+                h.cancelled = True
+                self._pending_cancels.append(h)
+            for h in list(self._jobs.values()):
+                h.cancelled = True
+                self._pending_cancels.append(h)
+            self._cond.notify_all()
+        if self._thread.is_alive():
+            self._thread.join(timeout = timeout)
+
+    def _finish_handle(self, handle, *, error = None, cancelled = False):
+        with self._lock:
+            if handle.finished:
+                return
+            if error is not None:
+                handle.error = error
+            if cancelled:
+                handle.cancelled = True
+            handle.finished = True
+            self._jobs.pop(handle.job, None)
+            self._active_set.discard(handle.job)
+        handle.done.set()
+
+    def _run(self):
+        while True:
+            with self._cond:
+                while (not self._stopping
+                       and not self._pending_enqueues
+                       and not self._pending_cancels
+                       and not self._pending_tasks
+                       and not self._jobs):
+                    self._cond.wait()
+                if (self._stopping and not self._jobs
+                        and not self._pending_enqueues and not self._pending_tasks):
+                    return
+                enqueues = self._pending_enqueues
+                self._pending_enqueues = []
+                cancels = self._pending_cancels
+                self._pending_cancels = []
+                tasks = self._pending_tasks
+                self._pending_tasks = []
+
+            for fn, fut in tasks:
+                if self._stopping:
+                    if not fut.done():
+                        fut.set_exception(RuntimeError("generator engine is shutting down"))
+                    continue
+                try:
+                    res = fn()
+                except BaseException as e:
+                    if not fut.done():
+                        fut.set_exception(e)
+                else:
+                    if not fut.done():
+                        fut.set_result(res)
+
+            for handle in enqueues:
+                if (self._stopping or handle.cancelled
+                        or (handle.should_stop is not None and handle.should_stop())):
+                    self._finish_handle(handle, cancelled = True)
+                    continue
+                try:
+                    self.generator.enqueue(handle.job)
+                except Exception as e:
+                    self._finish_handle(handle, error = e)
+                    continue
+                with self._lock:
+                    if not handle.finished:
+                        handle.enqueued = True
+                        self._jobs[handle.job] = handle
+
+            to_cancel = []
+            seen_cancel = set()
+            for h in cancels:
+                if id(h) not in seen_cancel:
+                    seen_cancel.add(id(h))
+                    to_cancel.append(h)
+            with self._lock:
+                current_handles = list(self._jobs.values())
+            for h in current_handles:
+                if id(h) not in seen_cancel and (
+                    self._stopping or h.cancelled
+                    or (h.should_stop is not None and h.should_stop())
+                ):
+                    seen_cancel.add(id(h))
+                    to_cancel.append(h)
+
+            for handle in to_cancel:
+                if handle.finished:
+                    continue
+                if handle.enqueued:
+                    try:
+                        self.generator.cancel(handle.job)
+                    except Exception:
+                        pass
+                self._finish_handle(handle, cancelled = True)
+
+            with self._lock:
+                has_jobs = bool(self._jobs)
+            if not has_jobs:
+                if self._stopping:
+                    return
+                continue
+
+            try:
+                results = self.generator.iterate()
+            except Exception as e:
+                with self._lock:
+                    failed = list(self._jobs.values())
+                    self._jobs.clear()
+                    self._active_set.clear()
+                for h in failed:
+                    try:
+                        self.generator.cancel(h.job)
+                    except Exception:
+                        pass
+                    self._finish_handle(h, error = e)
+                continue
+
+            for r in results:
+                job = r.get("job")
+                with self._lock:
+                    handle = self._jobs.get(job)
+                    if handle is None and job is None and len(self._jobs) == 1:
+                        handle = next(iter(self._jobs.values()))
+                    if handle is not None and r.get("stage") in ("started", "prefill", "streaming"):
+                        self._active_set.add(handle.job)
+                if handle is None:
+                    continue
+                if r.get("stage") == "error":
+                    err = r.get("error") or RuntimeError("generation failed")
+                    self._finish_handle(handle, error = err)
+                    continue
+                try:
+                    if handle.on_event is not None:
+                        handle.on_event(r)
+                except Exception as e:
+                    if handle.enqueued:
+                        try:
+                            self.generator.cancel(handle.job)
+                        except Exception:
+                            pass
+                    self._finish_handle(handle, error = e)
+                    continue
+                if r.get("eos"):
+                    self._finish_handle(handle)
+
+            if not results and hasattr(self.generator, "num_remaining_jobs"):
+                try:
+                    if self.generator.num_remaining_jobs() == 0:
+                        with self._lock:
+                            stranded = list(self._jobs.values())
+                            self._jobs.clear()
+                            self._active_set.clear()
+                        for h in stranded:
+                            self._finish_handle(h)
+                except Exception:
+                    pass
+
+
 def _cap_process_vram(grid_size):
     """Hard-cap this process per active GPU so unified-memory and multi-GPU
     boxes respect the configured GiB budget(s). ExLlama lifts the CUDA fraction
@@ -566,8 +845,9 @@ def _patch_exl3_gated_residual():
     return True
 
 
-def build_model(argv, use_draft = True):
+def build_model(argv, use_draft = True, max_batch_size = None, draft_max_rows = 0):
     from argparse import ArgumentParser
+    import inspect
 
     # The one-time JIT build of the CUDA extension can look like a hang;
     # say so before the import below blocks on it.
@@ -589,12 +869,17 @@ def build_model(argv, use_draft = True):
     parser = ArgumentParser()
     model_init.add_args(parser, add_draft_model_args = use_draft)
     args = parser.parse_args(argv)
+    gen_params = inspect.signature(Generator.__init__).parameters
+    gen_kwargs = {}
+    if max_batch_size is not None and "max_batch_size" in gen_params:
+        gen_kwargs["max_batch_size"] = int(max_batch_size)
+    if draft_max_rows and int(draft_max_rows) > 0 and "draft_max_rows" in gen_params:
+        gen_kwargs["draft_max_rows"] = int(draft_max_rows)
     if use_draft:
-        import inspect
         model, config, cache, tokenizer, draft_model, draft_config, draft_cache = \
             model_init.init(args, progress = True)
-        gen_kwargs = {"draft_model": draft_model, "draft_cache": draft_cache}
-        if "dynamic_draft_tokens" in inspect.signature(Generator.__init__).parameters:
+        gen_kwargs.update({"draft_model": draft_model, "draft_cache": draft_cache})
+        if "dynamic_draft_tokens" in gen_params:
             gen_kwargs["dynamic_draft_tokens"] = True
         generator = Generator(
             model, cache, tokenizer,
@@ -605,7 +890,7 @@ def build_model(argv, use_draft = True):
         )
     else:
         model, config, cache, tokenizer = model_init.init(args, progress = True)
-        generator = Generator(model, cache, tokenizer)
+        generator = Generator(model, cache, tokenizer, **gen_kwargs)
     return generator, tokenizer, config
 
 
@@ -927,10 +1212,12 @@ def template_effort(tokenizer, effort):
 def generate_full(generator, tokenizer, messages, max_tokens, temperature,
                   top_p, top_k, seed, tools, tool_choice = None, stop = None,
                   on_text = None, enable_thinking = True, should_stop = None,
-                  reasoning_effort = None, rid = None, streaming = False):
+                  reasoning_effort = None, rid = None, streaming = False,
+                  engine = None):
     """Blocking generation; returns (text, tool_calls, finish, p_toks, o_toks,
-    reasoning, content). rid/streaming only label the per-request stats line
-    (see _report_request); defaulted so existing callers are unaffected."""
+    reasoning, content). When `engine` (an EngineLoop) is provided, multiple
+    concurrent calls batch together on the GPU(s); rid/streaming label the
+    per-request stats line (see _report_request)."""
     schemas = build_tool_schemas(tools)
     tools, directive = tool_choice_directive(tool_choice, tools)
     if directive:
@@ -954,8 +1241,14 @@ def generate_full(generator, tokenizer, messages, max_tokens, temperature,
             raise ValueError(f"this server is running text-only ({vision['reason']}); "
                              "remove the image or restart with VISION=auto")
         images = [decode_image(u) for u in image_urls]
-        # GPU work: keep it out of the way of a running generation.
-        with gen_lock:
+        # GPU work: run on the engine thread between iterate() steps so it
+        # never collides with concurrent generation.
+        if engine is not None:
+            embeddings = engine.run_task(
+                lambda: [vm.get_image_embeddings(tokenizer = tokenizer, image = img)
+                         for img in images]
+            )
+        else:
             embeddings = [vm.get_image_embeddings(tokenizer = tokenizer, image = img)
                           for img in images]
         rendered = tokenizer.hf_render_chat_template(
@@ -995,6 +1288,7 @@ def generate_full(generator, tokenizer, messages, max_tokens, temperature,
         sampler = ComboSampler(temperature = temperature, top_k = top_k, top_p = top_p)
         stop_conditions = ["<|im_end|>", tokenizer.eos_token_id] + (stop or [])
         import inspect
+        job_params = inspect.signature(Job.__init__).parameters
         job_kwargs = {
             "input_ids": input_ids,
             "max_new_tokens": max_tokens,
@@ -1003,59 +1297,79 @@ def generate_full(generator, tokenizer, messages, max_tokens, temperature,
             "seed": seed,
             "embeddings": embeddings,
         }
+        if rid and "identifier" in job_params:
+            job_kwargs["identifier"] = rid
         if (os.environ.get("LOOP_STOP", "").strip().lower() in ("1", "true", "yes", "on")
-                and "stop_on_loop" in inspect.signature(Job.__init__).parameters):
+                and "stop_on_loop" in job_params):
             job_kwargs["stop_on_loop"] = True
         job = Job(**job_kwargs)
         prefill_seen = 0
         eos = {}      # engine per-stage timings, filled from the final EOS result
+        started_seen = False
         live = _LiveProgress(_req_tag(rid, streaming), prompt_toks)
-        t0 = time.time()   # before the lock: wall must include waiting for it
-        with gen_lock:
-            live.queued(time.time() - t0)
+        t0 = time.time()
+
+        def on_event(r):
+            nonlocal text, reason, prefill_seen, eos, started_seen
+            stage = r.get("stage")
+            if not started_seen and stage in ("started", "prefill", "streaming"):
+                started_seen = True
+                live.queued(time.time() - t0)
+            if stage == "prefill":
+                curr = int(r.get("curr_progress") or 0)
+                live.prefill(curr)
+                if curr > prefill_seen:
+                    _bump_stats(prompt = curr - prefill_seen)
+                    prefill_seen = curr
+            elif _result_new_tokens(r):
+                n = _result_new_tokens(r)
+                _bump_stats(completion = n)
+                live.decode(n)
+            chunk = r.get("text", "")
+            if chunk:
+                text += chunk
+                if on_text is not None:
+                    on_text(chunk)
+            if r.get("eos"):
+                reason = r.get("eos_reason", reason)
+                # The EOS dict is the only place the engine reports
+                # per-stage timings, and it is only sent on a natural
+                # finish: cancel() drops it, hence the empty-dict
+                # fallback path in _report_request.
+                eos = {
+                    "time_prefill": float(r.get("time_prefill") or 0.0),
+                    "time_generate": float(r.get("time_generate") or 0.0),
+                    "time_enqueued": float(r.get("time_enqueued") or 0.0),
+                    "new_tokens": int(r.get("new_tokens") or 0),
+                    "cached_tokens": int(r.get("cached_tokens") or 0),
+                    "accepted_draft_tokens": int(r.get("accepted_draft_tokens") or 0),
+                    "rejected_draft_tokens": int(r.get("rejected_draft_tokens") or 0),
+                }
+
+        if engine is not None:
+            handle = engine.submit(job, on_event = on_event, should_stop = should_stop)
+            handle.done.wait()
+            if handle.error is not None:
+                raise handle.error
+            if handle.cancelled:
+                reason = "cancelled"
+        else:
+            live.queued(0.0)
+            started_seen = True
             generator.enqueue(job)
             while generator.num_remaining_jobs():
-                # Stop has to reach the GPU, not just the socket. One check per
-                # decode step is a few milliseconds of latency and releases the
-                # job's cache pages immediately, so the next request is not
-                # queued behind a reply nobody is reading any more.
                 if should_stop is not None and should_stop():
                     generator.cancel(job)
                     reason = "cancelled"
                     break
                 for r in generator.iterate():
-                    if r.get("stage") == "prefill":
-                        curr = int(r.get("curr_progress") or 0)
-                        live.prefill(curr)
-                        if curr > prefill_seen:
-                            _bump_stats(prompt=curr - prefill_seen)
-                            prefill_seen = curr
-                    elif _result_new_tokens(r):
-                        n = _result_new_tokens(r)
-                        _bump_stats(completion=n)
-                        live.decode(n)
-                    chunk = r.get("text", "")
-                    if chunk:
-                        text += chunk
-                        if on_text is not None:
-                            on_text(chunk)
-                    if r.get("eos"):
-                        reason = r.get("eos_reason", reason)
-                        # The EOS dict is the only place the engine reports
-                        # per-stage timings, and it is only sent on a natural
-                        # finish: cancel() drops it, hence the empty-dict
-                        # fallback path in _report_request.
-                        eos = {
-                            "time_prefill": float(r.get("time_prefill") or 0.0),
-                            "time_generate": float(r.get("time_generate") or 0.0),
-                            "time_enqueued": float(r.get("time_enqueued") or 0.0),
-                            "new_tokens": int(r.get("new_tokens") or 0),
-                            "cached_tokens": int(r.get("cached_tokens") or 0),
-                            "accepted_draft_tokens": int(r.get("accepted_draft_tokens") or 0),
-                            "rejected_draft_tokens": int(r.get("rejected_draft_tokens") or 0),
-                        }
-            if reason != "cancelled" and prefill_seen < prompt_toks:
-                _bump_stats(prompt=prompt_toks - prefill_seen)
+                    if r.get("job") is not None and r.get("job") is not job:
+                        continue
+                    if r.get("stage") == "error":
+                        raise (r.get("error") or RuntimeError("generation failed"))
+                    on_event(r)
+        if reason != "cancelled" and prefill_seen < prompt_toks:
+            _bump_stats(prompt = prompt_toks - prefill_seen)
         attempt = {"eos": eos, "wall": time.time() - t0}
         return job
 
@@ -1079,8 +1393,11 @@ def generate_full(generator, tokenizer, messages, max_tokens, temperature,
     if retried:
         # the caller waited for both attempts, not just the one it got
         attempt["wall"] = time.time() - req_t0
-    seq = job.sequences[0]
-    out_toks = int(seq.sequence_ids.seq_len - prompt_toks)
+    try:
+        seq = job.sequences[0]
+        out_toks = max(0, int(seq.sequence_ids.seq_len - prompt_toks))
+    except Exception:
+        out_toks = 0
     # One stats line per request, for the run that produced the returned
     # reply: a greedy retry's discarded first attempt is summarized by the
     # "retry" tag rather than a second line, because the caller only ever
@@ -1137,10 +1454,18 @@ async def models(request):
 
 
 async def health(request):
+    engine = request.app.get("engine")
+    active_reqs = engine.active_count if engine is not None else 0
+    queued_reqs = engine.queued_count if engine is not None else 0
+    busy = (engine.num_jobs > 0) if engine is not None else False
     with stats_lock:
         return web.json_response({
             "ok": True,
-            "busy": gen_lock.locked(),
+            "busy": busy,
+            "active_requests": active_reqs,
+            "queued_requests": queued_reqs,
+            "max_batch_size": stats.get("max_batch_size", 1),
+            "draft_max_rows": stats.get("draft_max_rows", 0),
             "backend": "exl3",
             "prompt_tokens_total": stats["prompt_tokens_total"],
             "completion_tokens_total": stats["completion_tokens_total"],
@@ -1204,7 +1529,7 @@ def parse_request(body):
 
 async def chat_completions(request):
     app = request.app
-    generator, tokenizer = app["generator"], app["tokenizer"]
+    generator, tokenizer, engine = app["generator"], app["tokenizer"], app.get("engine")
     try:
         body = await request.json()
     except web.HTTPRequestEntityTooLarge:
@@ -1233,7 +1558,7 @@ async def chat_completions(request):
                 req["max_tokens"], req["temperature"], req["top_p"], req["top_k"],
                 req["seed"], req["tools"], req["tool_choice"], req["stop"],
                 None, req["enable_thinking"], None,
-                req["reasoning_effort"], rid = cid)
+                req["reasoning_effort"], rid = cid, engine = engine)
         except AssertionError as e:
             return web.json_response(
                 {"error": {"message": f"context/cache: {e}", "type": "invalid_request_error"}},
@@ -1290,7 +1615,7 @@ async def chat_completions(request):
                     enable_thinking = req["enable_thinking"],
                     reasoning_effort = req["reasoning_effort"],
                     should_stop = gone.is_set,
-                    rid = cid, streaming = True)
+                    rid = cid, streaming = True, engine = engine)
                 loop.call_soon_threadsafe(
                     queue.put_nowait,
                     ("done", (calls, finish, reasoning, content, ptoks, otoks)))
@@ -1590,6 +1915,13 @@ def main():
                     help = "Tensor-parallel backend: native (default, best for PCIe) or nccl (NVLink)")
     ap.add_argument("-tp_moe_ts", "--tp_moe_tensor_split", action = "store_true",
                     help = "(TP) Use tensor split for MoE layers rather than expert parallelism")
+    ap.add_argument("-mbs", "--max_batch_size", type = str, default = "auto",
+                    help = "Max concurrent streams batched on the GPU(s): 'auto' "
+                           "(8 on multi-GPU / >=24 GB rigs, 4 on smaller single GPUs) "
+                           "or an integer 1..256")
+    ap.add_argument("--draft_max_rows", type = int, default = 0,
+                    help = "Optional ceiling on speculative decoding rows "
+                           "batch_size * (1 + draft_window) (0 = engine default)")
     ap.add_argument("-ngr", "--ngram_ram", action = "store_true",
                     help = "Keep the Qwen4 Engram PLE n-gram table in system RAM instead of streaming from disk (~41 GB RAM)")
     ap.add_argument("-cs", "--cache_size", type = int, default = 199936,
@@ -1636,10 +1968,11 @@ def main():
     import torch
     device_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
     use_tp, active_devices = resolve_tensor_parallel(args.tensor_parallel, splits, device_count)
+    max_batch_size = resolve_max_batch_size(args.max_batch_size, active_devices, splits)
     _draft = args.draft_model.lower()
     use_mtp = _draft == "mtp"
     use_draft = _draft not in ("none", "", "-")
-    argv = ["-m", args.model, "-cs", str(args.cache_size)]
+    argv = ["-m", args.model, "-cs", str(args.cache_size), "-ambs", str(max_batch_size)]
     if splits is not None:
         argv += ["-gs", ",".join(f"{x:g}" for x in splits)]
     if use_tp:
@@ -1667,16 +2000,25 @@ def main():
     print(f" == loading {args.model}"
           + (" + MTP head" if use_mtp else
              (f" + draft {args.draft_model}" if use_draft else " (no draft)"))
-          + gpu_note + " ...", flush = True)
+          + gpu_note + f", max_batch_size={max_batch_size} ...", flush = True)
     # Turn SIGTERM into a clean exit so ExLlamaV3's atexit hook terminates
     # spawned TP worker processes and frees VRAM on all GPUs.
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, lambda _signum, _frame: sys.exit(0))
-    generator, tokenizer, config = build_model(argv, use_draft = use_draft)
+    generator, tokenizer, config = build_model(
+        argv,
+        use_draft = use_draft,
+        max_batch_size = max_batch_size,
+        draft_max_rows = args.draft_max_rows,
+    )
+    effective_batch = int(getattr(generator, "max_batch_size", max_batch_size) or max_batch_size)
     stats["context_length"] = int(args.cache_size)
     stats["gpus"] = list(active_devices)
     stats["tensor_parallel"] = bool(use_tp)
     stats["tp_backend"] = args.tp_backend if use_tp else None
+    stats["max_batch_size"] = effective_batch
+    stats["draft_max_rows"] = int(args.draft_max_rows or 0)
+    engine = EngineLoop(generator)
     if args.vision == "auto":
         print(" == loading vision tower (images) ...", flush = True)
         load_vision(config, args.image_max_pixels, active_devices = active_devices)
@@ -1706,6 +2048,7 @@ def main():
     app = web.Application(client_max_size = args.max_body_mb * 1024 * 1024)
     app["generator"] = generator
     app["tokenizer"] = tokenizer
+    app["engine"] = engine
     app["max_body_mb"] = args.max_body_mb
     app.router.add_get("/v1/models", models)
     app.router.add_get("/health", health)
@@ -1729,6 +2072,7 @@ def main():
         if gpu_line:
             lines.append(gpu_line[:inner])
         lines += [
+            f"  Streams: up to {effective_batch} concurrent"[:inner],
             ("  Images: ON  (max %.1f MP per image)" % (vision["max_pixels"] / 1e6))
             if vision["model"] is not None else "  Images: off (text only)",
             (f"  Chat: http://127.0.0.1:{args.harness_port}/  (harness)"[:inner]
@@ -1741,13 +2085,21 @@ def main():
         print(flush = True)
 
     async def serve():
+        loop = asyncio.get_running_loop()
+        pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers = max(32, effective_batch * 2),
+            thread_name_prefix = "exl3-req",
+        )
+        loop.set_default_executor(pool)
         runner = web.AppRunner(app)
         await runner.setup()
         site = web.TCPSite(runner, args.host, args.port)
         try:
             await site.start()          # the port is actually bound here
         except OSError as e:
+            engine.stop()
             await runner.cleanup()
+            pool.shutdown(wait = False)
             raise SystemExit(
                 f"\n  Could not listen on {args.host}:{args.port} - {e}.\n"
                 f"  Another copy of the server is probably already running.\n"
@@ -1757,7 +2109,9 @@ def main():
             while True:
                 await asyncio.sleep(0.5)   # short ticks so Ctrl+C is noticed on Windows
         finally:
+            engine.stop()
             await runner.cleanup()
+            pool.shutdown(wait = False)
 
     try:
         asyncio.run(serve())

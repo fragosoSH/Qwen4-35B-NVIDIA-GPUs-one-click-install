@@ -456,6 +456,8 @@ fi
 TENSOR_PARALLEL="$(echo "${TENSOR_PARALLEL:-auto}" | tr '[:upper:]' '[:lower:]')"
 TP_BACKEND="$(echo "${TP_BACKEND:-native}" | tr '[:upper:]' '[:lower:]')"
 TP_MOE_TENSOR_SPLIT="$(echo "${TP_MOE_TENSOR_SPLIT:-no}" | tr '[:upper:]' '[:lower:]')"
+MAX_CONCURRENT="${MAX_CONCURRENT:-auto}"
+DRAFT_MAX_ROWS="${DRAFT_MAX_ROWS:-0}"
 NGRAM_RAM="$(echo "${NGRAM_RAM:-no}" | tr '[:upper:]' '[:lower:]')"
 VISION="$(echo "${VISION:-auto}" | tr '[:upper:]' '[:lower:]')"
 case "$VISION" in
@@ -533,12 +535,16 @@ cmd=("$PYTHON" -u tools/serve_openai.py
      --grid_size "$GPU_MEM_GB"
      --tensor_parallel "$TENSOR_PARALLEL"
      --tp_backend "$TP_BACKEND"
+     --max_batch_size "$MAX_CONCURRENT"
      --vision "$VISION"
      --image_max_pixels "$IMAGE_MAX_PIXELS")
 
 case "$TP_MOE_TENSOR_SPLIT" in
     1|yes|true|on) cmd+=(--tp_moe_tensor_split) ;;
 esac
+if [ "${DRAFT_MAX_ROWS:-0}" != "0" ]; then
+    cmd+=(--draft_max_rows "$DRAFT_MAX_ROWS")
+fi
 case "$NGRAM_RAM" in
     1|yes|true|on) cmd+=(--ngram_ram) ;;
 esac
